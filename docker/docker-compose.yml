@@ -1,0 +1,98 @@
+version: "3.9"
+
+# ── Shared environment variables ───────────────────────────────────────────────
+x-common-env: &common-env
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/1
+  RESPECT_ROBOTS_TXT: "true"
+  DEBUG: "false"
+
+services:
+
+  # ── FastAPI application server ───────────────────────────────────────────────
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: webpeel:latest
+    container_name: webpeel_api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      <<: *common-env
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    volumes:
+      # Mount source for hot-reload in development — remove for production
+      - ../app:/app/app:ro
+    command: >
+      uvicorn app.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+
+  # ── Celery worker (crawl + extract queues) ───────────────────────────────────
+  worker:
+    image: webpeel:latest
+    container_name: webpeel_worker
+    restart: unless-stopped
+    environment:
+      <<: *common-env
+    depends_on:
+      redis:
+        condition: service_healthy
+    # Chromium inside Docker needs /dev/shm large enough for browser sandbox
+    shm_size: "512m"
+    command: >
+      celery -A app.workers.celery_app worker
+      --loglevel=info
+      -Q crawl,extract,default
+      --concurrency=4
+      --max-tasks-per-child=50
+
+  # ── Flower — Celery monitoring dashboard ─────────────────────────────────────
+  flower:
+    image: webpeel:latest
+    container_name: webpeel_flower
+    restart: unless-stopped
+    ports:
+      - "5555:5555"
+    environment:
+      <<: *common-env
+      FLOWER_PORT: "5555"
+    depends_on:
+      - redis
+      - worker
+    command: >
+      celery -A app.workers.celery_app flower
+      --port=5555
+      --loglevel=info
+
+  # ── Redis — message broker + result backend ──────────────────────────────────
+  redis:
+    image: redis:7.2-alpine
+    container_name: webpeel_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  redis_data:
+    driver: local
